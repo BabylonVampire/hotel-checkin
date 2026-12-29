@@ -1,0 +1,265 @@
+// Схема сущностей (часть 10) + учётное ядро (часть 12)
+generator client {
+  provider      = "prisma-client-js"
+  binaryTargets = ["native", "linux-musl-openssl-3.0.x"]
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum RoomStatus {
+  dirty
+  cleaning
+  clean
+  verified
+  occupied
+  out_of_order
+}
+
+enum StayStatus {
+  draft
+  checked_in
+  closed
+  cancelled
+}
+
+enum BookingStatus {
+  confirmed
+  used
+  no_show
+  cancelled
+}
+
+enum Role {
+  reception
+  housekeeper
+  supervisor
+  manager
+}
+
+enum PaymentType {
+  pay
+  hold
+  capture
+  release
+  refund
+}
+
+enum PaymentStatus {
+  pending
+  success
+  declined
+}
+
+/// В MVP одна запись, задел под сеть отелей
+model Hotel {
+  id       Int       @id @default(autoincrement())
+  name     String
+  rooms    Room[]
+  bookings Booking[]
+  users    User[]
+}
+
+model Category {
+  id       Int       @id @default(autoincrement())
+  name     String    @unique
+  /// Чем больше, тем выше категория: нужно для апгрейда
+  rank     Int       @unique
+  /// Цена приходит из системы бронирования, у нас её не меняют
+  price    Int
+  rooms    Room[]
+  bookings Booking[]
+  stays    Stay[]
+}
+
+model Room {
+  id         Int        @id @default(autoincrement())
+  hotelId    Int
+  hotel      Hotel      @relation(fields: [hotelId], references: [id])
+  number     String
+  categoryId Int
+  category   Category   @relation(fields: [categoryId], references: [id])
+  status     RoomStatus @default(dirty)
+  /// Кто убирает или почему номер не в работе
+  note       String?
+  changedAt  DateTime   @default(now())
+  stays      Stay[]
+  keys       KeyCard[]
+
+  @@unique([hotelId, number])
+}
+
+model Booking {
+  id         Int           @id @default(autoincrement())
+  hotelId    Int
+  hotel      Hotel         @relation(fields: [hotelId], references: [id])
+  /// Номер брони во внешней системе
+  number     String        @unique
+  lastName   String
+  firstName  String
+  phone      String
+  categoryId Int
+  category   Category      @relation(fields: [categoryId], references: [id])
+  from       DateTime      @db.Date
+  to         DateTime      @db.Date
+  /// Стоимость всего проживания из системы бронирования
+  total      Int
+  payer      String?
+  status     BookingStatus @default(confirmed)
+  stays      Stay[]
+
+  @@index([status, from])
+}
+
+model Stay {
+  id          Int                @id @default(autoincrement())
+  bookingId   Int?
+  booking     Booking?           @relation(fields: [bookingId], references: [id])
+  /// Забронированная категория. Номер может быть выше неё (апгрейд)
+  categoryId  Int
+  category    Category           @relation(fields: [categoryId], references: [id])
+  roomId      Int?
+  room        Room?              @relation(fields: [roomId], references: [id])
+  from        DateTime           @db.Date
+  to          DateTime           @db.Date
+  total       Int
+  /// Плательщик: гость или организация
+  payer       String?
+  status      StayStatus         @default(draft)
+  createdAt   DateTime           @default(now())
+  checkedInAt DateTime?
+  closedAt    DateTime?
+  guests      Guest[]
+  payments    PaymentOperation[]
+  keys        KeyCard[]
+  exportId    Int?
+  export      ExportBatch?       @relation(fields: [exportId], references: [id])
+
+  @@index([status])
+}
+
+model Guest {
+  id          Int               @id @default(autoincrement())
+  stayId      Int
+  stay        Stay              @relation(fields: [stayId], references: [id])
+  isMain      Boolean           @default(false)
+  lastName    String
+  firstName   String
+  middleName  String?
+  birthDate   DateTime          @db.Date
+  citizenship String
+  docSeries   String?
+  docNumber   String
+  scanned     Boolean
+  card        RegistrationCard?
+}
+
+/// На каждого гостя своя
+model RegistrationCard {
+  id        Int       @id @default(autoincrement())
+  guestId   Int       @unique
+  guest     Guest     @relation(fields: [guestId], references: [id], onDelete: Cascade)
+  printedAt DateTime  @default(now())
+  signedAt  DateTime?
+}
+
+model PaymentOperation {
+  id        Int           @id @default(autoincrement())
+  stayId    Int
+  stay      Stay          @relation(fields: [stayId], references: [id])
+  type      PaymentType
+  amount    Int
+  status    PaymentStatus @default(pending)
+  /// Номер чека или причина отказа
+  receipt   String?
+  userId    Int
+  user      User          @relation(fields: [userId], references: [id])
+  createdAt DateTime      @default(now())
+
+  @@index([stayId])
+}
+
+model KeyCard {
+  id         Int       @id @default(autoincrement())
+  stayId     Int
+  stay       Stay      @relation(fields: [stayId], references: [id])
+  roomId     Int
+  room       Room      @relation(fields: [roomId], references: [id])
+  code       String    @unique
+  validUntil DateTime
+  issuedAt   DateTime  @default(now())
+  disabledAt DateTime?
+}
+
+model User {
+  id       Int                @id @default(autoincrement())
+  hotelId  Int
+  hotel    Hotel              @relation(fields: [hotelId], references: [id])
+  login    String             @unique
+  name     String
+  role     Role
+  password String
+  sessions Session[]
+  payments PaymentOperation[]
+  postings Posting[]
+  exports  ExportBatch[]
+}
+
+model Session {
+  /// SHA-256 от токена: сам токен есть только в cookie
+  hash      String   @id
+  userId    Int
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  expiresAt DateTime
+}
+
+/// Журнал входов и просмотров паспортных данных. К учёту не относится
+model AccessLog {
+  id     Int      @id @default(autoincrement())
+  at     DateTime @default(now())
+  who    String
+  action String
+  detail String?
+}
+
+/// Файл для МВД
+model ExportBatch {
+  id        Int      @id @default(autoincrement())
+  from      DateTime @db.Date
+  to        DateTime @db.Date
+  createdAt DateTime @default(now())
+  userId    Int
+  user      User     @relation(fields: [userId], references: [id])
+  guests    Int
+  /// Строки таблицы в JSON. Файл Excel собирается при скачивании
+  content   String
+  stays     Stay[]
+}
+
+/// Проводка. Счёт null – внешний мир
+model Posting {
+  id         Int      @id @default(autoincrement())
+  /// rooms – штуки, money – рубли
+  resource   String
+  /// Класс проводок
+  kind       String
+  credit     String?
+  creditAn   String[]
+  debit      String?
+  debitAn    String[]
+  qty        Int
+  /// Когда событие произошло
+  occurredAt DateTime
+  /// Когда его внесли в систему
+  recordedAt DateTime @default(now())
+  /// Объект, из-за которого создана проводка
+  source     String
+  userId     Int?
+  user       User?    @relation(fields: [userId], references: [id])
+
+  @@index([resource, debit])
+  @@index([resource, credit])
+  @@index([source])
+}
